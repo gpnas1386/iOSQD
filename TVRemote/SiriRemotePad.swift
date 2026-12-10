@@ -11,7 +11,6 @@ import UIKit
 struct SiriRemotePad: View {
     @EnvironmentObject var controller: RemoteController
 
-    @State private var text = ""
     @State private var appID = ""
 
     var body: some View {
@@ -31,10 +30,8 @@ struct SiriRemotePad: View {
                 volumeBar
                     .frame(maxWidth: 300)
 
-                if controller.isTCL {
-                    TextInputSection()
-                } else {
-                    googleInputSection
+                TextInputSection()
+                if !controller.isTCL {
                     googleLaunchSection
                 }
             }
@@ -156,24 +153,6 @@ struct SiriRemotePad: View {
         }
         .foregroundColor(.primary)
         .background(Capsule().fill(Color(.secondarySystemBackground)))
-    }
-
-    // MARK: Google TV 输入
-
-    private var googleInputSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("文字输入").font(.caption).foregroundColor(.secondary)
-            HStack(spacing: 10) {
-                TextField("发送文字到电视", text: $text)
-                    .textFieldStyle(.roundedBorder)
-                    .autocorrectionDisabled()
-                Button("发送") {
-                    controller.sendText(text)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(text.isEmpty)
-            }
-        }
     }
 
     private var googleLaunchSection: some View {

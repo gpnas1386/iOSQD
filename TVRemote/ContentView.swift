@@ -187,7 +187,7 @@ struct ContentView: View {
             }
             .font(.caption)
 
-            ForEach(["SSDP", "TCL", "Bonjour"], id: \.self) { key in
+            ForEach(["SSDP", "TCL", "Bonjour", "网段"], id: \.self) { key in
                 HStack {
                     Text(key)
                     Spacer()
@@ -249,7 +249,7 @@ struct ContentView: View {
     }
 
     private var actionRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 controller.refresh()
             } label: {
@@ -258,6 +258,24 @@ struct ContentView: View {
             }
             .buttonStyle(.bordered)
             .disabled(controller.isScanning)
+
+            Menu {
+                ForEach(TVBrand.allCases) { brand in
+                    Button {
+                        controller.selectedBrand = brand
+                    } label: {
+                        if controller.selectedBrand == brand {
+                            Label(brand.title, systemImage: "checkmark")
+                        } else {
+                            Text(brand.title)
+                        }
+                    }
+                }
+            } label: {
+                Label(controller.selectedBrand.title, systemImage: "square.stack.3d.up")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
 
             Button {
                 showDevices = true
@@ -394,6 +412,25 @@ struct DeviceListView: View {
                             }
                         }
                     }
+                }
+
+                Section("品牌 / 协议") {
+                    Picker("连接方式", selection: Binding(
+                        get: { controller.selectedBrand },
+                        set: { controller.selectedBrand = $0 }
+                    )) {
+                        ForEach(TVBrand.allCases) { brand in
+                            Text(brand.title).tag(brand)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Text(controller.selectedBrand.subtitle)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                    Text("选「自动检测」时按扫描结果自动选协议；换到朋友家、换了电视，在这里手动指定品牌最快。")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
                 }
 
                 Section("手动连接") {

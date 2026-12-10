@@ -32,10 +32,47 @@ final class RemoteController: NSObject, ObservableObject {
         case offline     // 多次重连失败（界面保留，可手动重试）
     }
 
-    enum ProtocolKind {
+    enum ProtocolKind: Equatable {
         case googleTV
         case tcl
+        case samsung
+        case lg
+        case roku
         case unknown
+
+        var label: String {
+            switch self {
+            case .tcl: return "TCL"
+            case .googleTV: return "Google TV"
+            case .samsung: return "三星"
+            case .lg: return "LG"
+            case .roku: return "Roku"
+            case .unknown: return "未识别"
+            }
+        }
+
+        /// 存储用的 kind 字符串
+        var storageKey: String {
+            switch self {
+            case .tcl: return "tcl"
+            case .googleTV: return "google"
+            case .samsung: return "samsung"
+            case .lg: return "lg"
+            case .roku: return "roku"
+            case .unknown: return "unknown"
+            }
+        }
+
+        static func fromStorage(_ s: String) -> ProtocolKind? {
+            switch s {
+            case "tcl": return .tcl
+            case "google": return .googleTV
+            case "samsung": return .samsung
+            case "lg": return .lg
+            case "roku": return .roku
+            default: return nil
+            }
+        }
     }
 
     struct Device: Identifiable, Hashable {
@@ -43,14 +80,16 @@ final class RemoteController: NSObject, ObservableObject {
         let host: String
         let kind: ProtocolKind
         var ports: [UInt16] = []
+        /// 协议判定是否来自权威渠道（TCL 广播发现 / Bonjour），SSDP 字符串推断视为非权威
+        var trusted: Bool = false
         var id: String { host }
 
         var protocolLabel: String {
             switch kind {
-            case .tcl: return "TCL"
-            case .googleTV: return "Google TV"
             case .unknown:
                 return ports.isEmpty ? "未识别" : PortScanner.inferProtocol(ports)
+            default:
+                return kind.label
             }
         }
     }
@@ -82,6 +121,15 @@ final class RemoteController: NSObject, ObservableObject {
     @Published var reconnectAttempt = 0
     /// 最近一次断开原因（展示在横幅里，便于反馈）
     @Published var lastDisconnectReason = ""
+
+    /// 品牌 / 协议选择（自动检测为默认，持久化保存）
+    @Published var selectedBrand: TVBrand = {
+        TVBrand(rawValue: UserDefaults.standard.string(forKey: "selected.brand") ?? "") ?? .auto
+    }() {
+        didSet {
+            UserDefaults.standard.set(selectedBrand.rawValue, forKey: "selected.brand")
+        }
+    }
 
     /// 是否启用按键震动反馈（默认开，持久化）
     @Published var hapticsEnabled: Bool = {
@@ -128,17 +176,28 @@ final class RemoteController: NSObject, ObservableObject {
     private var browsers: [NetServiceBrowser] = []
     private var resolvingServices: [NetService] = []
     private var connection: NWConnection?
-    private var tclRemote: TCLRemote?
+    private var link: RemoteLink?
     private var currentProtocol: ProtocolKind = .googleTV
 
-    // Google TV 按键码 -> TCL 按键码映射
-    private static let googleToTCL: [Int: TCLRemote.Key] = [
-        19: .up, 20: .down, 21: .left, 22: .right, 23: .ok,
-        4: .back, 3: .home, 82: .menu,
-        24: .volUp, 25: .volDown, 164: .mute,
-        166: .chUp, 167: .chDown,
-        26: .power
-    ]
+    /// 由链接实例构造工厂：按协议类型创建对应的遥控链路
+    private func makeLink(for kind: ProtocolKind) -> RemoteLink? {
+        switch kind {
+        case .tcl: return TCLRemote()
+        case .samsung: return SamsungRemote()
+        case .lg: return LGRemote()
+        case .roku: return RokuRemote()
+        default: return nil
+        }
+    }
+
+    /// 关闭当前品牌链路
+    private func closeLink() {
+        link?.onDisconnect = nil
+        link?.onIncoming = nil
+        link?.disconnect()
+        link = nil
+    }
+
     private var receiveBuffer = Data()
     private var mode: Mode = .remote
     private var identity: SecIdentity?
@@ -155,7 +214,7 @@ final class RemoteController: NSObject, ObservableObject {
         super.init()
         identity = IdentityStore.loadIdentity()
         Haptics.enabled = hapticsEnabled
-        scanStatus = ["SSDP": "待扫描", "TCL": "待扫描", "Bonjour": "待扫描"]
+        scanStatus = ["SSDP": "待扫描", "TCL": "待扫描", "Bonjour": "待扫描", "网段": "待扫描"]
 
         // 从后台回到前台时，若还没连上就自动重连（TCP 长连接会被系统挂断）
         foregroundObserver = NotificationCenter.default.addObserver(
@@ -177,12 +236,12 @@ final class RemoteController: NSObject, ObservableObject {
             currentHost = saved.host
             currentDeviceName = saved.name
             appendLog("上次设备：\(saved.name) @ \(saved.host)（\(saved.kind)）")
-            if saved.kind == "tcl" {
-                // 关键优化：TCL 设备直接重连，不再依赖「多屏互动」触发的广播发现
-                currentProtocol = .tcl
+            if let kind = ProtocolKind.fromStorage(saved.kind), kind != .googleTV {
+                // 关键优化：品牌协议设备直接重连，不再依赖「多屏互动」触发的广播发现
+                currentProtocol = kind
                 hasConnectedOnce = true          // 保留遥控界面，避免启动时又回到扫描页
                 linkState = .reconnecting
-                appendLog("直接重连上次的 TCL 设备，跳过扫描")
+                appendLog("直接重连上次的 \(kind.label) 设备，跳过扫描")
                 startAutoReconnect(host: saved.host)
             } else {
                 connectRemote(host: saved.host, pairIfNeeded: true)
@@ -198,7 +257,7 @@ final class RemoteController: NSObject, ObservableObject {
 
     func refresh() {
         devices.removeAll()
-        scanStatus = ["SSDP": "进行中", "TCL": "进行中", "Bonjour": "进行中"]
+        scanStatus = ["SSDP": "进行中", "TCL": "进行中", "Bonjour": "进行中", "网段": "待扫描"]
         // 已经连过电视时，扫描只在后台跑，不把用户踢回扫描页
         if !hasConnectedOnce {
             state = .searching
@@ -236,7 +295,9 @@ final class RemoteController: NSObject, ObservableObject {
                 self.scanStatus["SSDP"] = "\(results.count) 台"
                 for r in results {
                     self.appendLog("SSDP ✓ \(r.name) @ \(r.host)")
-                    self.mergeDevice(name: r.name, host: r.host, kind: .unknown)
+                    // 从 SSDP 响应的 Server / 描述文件推断品牌（非权威，权威判定交给端口探测和品牌发现）
+                    let hint = Self.inferKind(from: "\(r.server) \(r.deviceType) \(r.name) \(r.location)")
+                    self.mergeDevice(name: r.name, host: r.host, kind: hint, trusted: false)
                 }
                 if results.isEmpty {
                     self.appendLog("SSDP 无响应：可能路由器开了「AP 隔离 / 访客网络」，或电视未联网")
@@ -252,7 +313,7 @@ final class RemoteController: NSObject, ObservableObject {
                 guard let self = self else { return }
                 self.scanStatus["TCL"] = "\(tclDevices.count) 台"
                 for d in tclDevices {
-                    self.mergeDevice(name: d.name, host: d.host, kind: .tcl)
+                    self.mergeDevice(name: d.name, host: d.host, kind: .tcl, trusted: true)
                 }
                 // 电视重启后 IP 可能变化：重连中若发现新地址，切换过去
                 if self.linkState != .online,
@@ -276,15 +337,38 @@ final class RemoteController: NSObject, ObservableObject {
         }
         appendLog("Bonjour → 浏览 _androidtvremote2 / _androidtvremote")
 
-        // 无论哪路先结束，6 秒后统一收尾
+        // 无论哪路先结束，6 秒后统一收尾；若一无所获，再做全网段端口扫描兜底
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             guard let self = self else { return }
             self.isScanning = false
             guard self.linkState != .online else { return }   // 已连上就别覆盖提示语
+
             if self.devices.isEmpty {
-                self.message = "未发现设备，请展开诊断日志查看详情"
-                self.appendLog("扫描结束：未发现任何设备")
+                self.message = "常规发现无结果，全网段扫描中…（约 10 秒）"
+                self.scanStatus["网段"] = "进行中"
+                self.appendLog("常规发现无结果 → 启动全网段端口扫描（本机所有网段的 /24 范围）")
+                SubnetScanner.scan(log: { [weak self] text in
+                    self?.safeLog(text)
+                }, completion: { [weak self] found in
+                    Task { @MainActor in
+                        guard let self = self else { return }
+                        self.scanStatus["网段"] = "\(found.count) 台"
+                        for f in found {
+                            let kind = Self.kindFromPorts(f.ports)
+                            self.mergeDevice(name: "设备 \(f.host)", host: f.host,
+                                             kind: kind, trusted: false, ports: f.ports)
+                            self.appendLog("网段扫描 ✓ \(f.host)：\(PortScanner.describe(f.ports))")
+                        }
+                        if found.isEmpty {
+                            self.message = "未发现设备：请确认电视已开机、手机与电视连同一 Wi-Fi"
+                            self.appendLog("网段扫描：无任何结果（电视可能关机或路由器开了 AP 隔离）")
+                        } else {
+                            self.message = "发现 \(self.devices.count) 台设备，点「设备」选择"
+                            self.appendLog("扫描结束：共 \(self.devices.count) 台设备")
+                        }
+                    }
+                })
             } else {
                 self.message = "发现 \(self.devices.count) 台设备，点「设备」选择"
                 self.appendLog("扫描结束：共 \(self.devices.count) 台设备")
@@ -292,19 +376,54 @@ final class RemoteController: NSObject, ObservableObject {
         }
     }
 
-    /// 合并同一 IP 的设备信息（协议优先级：tcl / googleTV > unknown）
-    private func mergeDevice(name: String, host: String, kind: ProtocolKind) {
+    /// 根据开放端口推断协议类型（网段扫描结果用）
+    private static func kindFromPorts(_ ports: [UInt16]) -> ProtocolKind {
+        if ports.contains(6553) { return .tcl }
+        if ports.contains(6466) { return .googleTV }
+        if ports.contains(8060) { return .roku }
+        if ports.contains(3000) || ports.contains(3001) { return .lg }
+        if ports.contains(8002) || ports.contains(8001) || ports.contains(36866) { return .samsung }
+        return .unknown
+    }
+
+    /// 从 SSDP 响应文本推断品牌（仅作提示用，非权威判定）
+    private static func inferKind(from text: String) -> ProtocolKind {
+        let t = text.lowercased()
+        if t.contains("tizen") || t.contains("samsung") { return .samsung }
+        if t.contains("webos") || t.contains("lg smart") { return .lg }
+        if t.contains("roku") { return .roku }
+        if t.contains("tcl") || t.contains("ffid") { return .tcl }
+        if t.contains("android") { return .googleTV }
+        return .unknown
+    }
+
+    /// 合并同一 IP 的设备信息。
+    /// 权威渠道（TCL 广播 / Bonjour / 网段扫描端口判定）可覆盖 SSDP 的品牌推断；
+    /// 反之 SSDP 推断只在设备尚未有明确协议时生效。
+    private func mergeDevice(name: String, host: String, kind: ProtocolKind,
+                             trusted: Bool = false, ports: [UInt16] = []) {
         if let idx = devices.firstIndex(where: { $0.host == host }) {
             let old = devices[idx]
-            if old.kind == .unknown && kind != .unknown {
+            let shouldReplace = trusted && (!old.trusted || old.kind != kind)
+            if shouldReplace {
                 devices[idx] = Device(name: name.isEmpty ? old.name : name,
-                                      host: host, kind: kind, ports: old.ports)
+                                      host: host, kind: kind, ports: old.ports.isEmpty ? ports : old.ports,
+                                      trusted: true)
+            } else if old.kind == .unknown && kind != .unknown {
+                devices[idx] = Device(name: name.isEmpty ? old.name : name,
+                                      host: host, kind: kind, ports: old.ports.isEmpty ? ports : old.ports,
+                                      trusted: old.trusted || trusted)
+            } else if !ports.isEmpty && old.ports.isEmpty {
+                devices[idx] = Device(name: old.name, host: host, kind: old.kind,
+                                      ports: ports, trusted: old.trusted)
             }
             return
         }
         devices.append(Device(name: name.isEmpty ? host : name, host: host,
-                              kind: kind, ports: []))
-        probePorts(for: host)
+                              kind: kind, ports: ports, trusted: trusted))
+        if ports.isEmpty {
+            probePorts(for: host)
+        }
     }
 
     /// 对发现的 IP 做端口探测，判断它支持哪种遥控协议
@@ -359,7 +478,7 @@ final class RemoteController: NSObject, ObservableObject {
             "导出时间：\(df.string(from: Date()))",
             "版本：v\(ver) (\(build))",
             "设备：\(currentDeviceName) @ \(currentHost.isEmpty ? "无" : currentHost)",
-            "协议：\(isTCL ? "TCL" : "Google TV")",
+            "协议：\(currentProtocol.label)",
             "状态：\(stateText) / 链路 \(linkText)",
             "本机 Wi-Fi：\(wifiAddress.isEmpty ? "未连接" : wifiAddress)",
             "自动重连：\(autoReconnectEnabled ? "开" : "关")",
@@ -399,9 +518,19 @@ final class RemoteController: NSObject, ObservableObject {
         }
         currentDeviceName = device.name
         currentHost = device.host
-        switch device.kind {
-        case .tcl:
-            connectTCL(host: device.host)
+        // 品牌：用户强制指定时优先；否则按设备识别结果
+        let kind: ProtocolKind
+        if let forced = selectedBrand.kind {
+            kind = forced
+            if forced != device.kind {
+                appendLog("已强制指定品牌「\(selectedBrand.title)」，忽略自动识别的 \(device.kind.label)")
+            }
+        } else {
+            kind = device.kind
+        }
+        switch kind {
+        case .tcl, .samsung, .lg, .roku:
+            connectBrand(kind, host: device.host)
         case .googleTV:
             connectRemote(host: device.host, pairIfNeeded: true)
         case .unknown:
@@ -416,8 +545,17 @@ final class RemoteController: NSObject, ObservableObject {
         currentDeviceName = clean
         state = .connecting
         message = "正在探测 \(clean) …"
-        appendLog("手动连接 \(clean)：开始端口探测")
 
+        // 强制指定品牌：跳过探测直接连
+        if let forced = selectedBrand.kind {
+            appendLog("手动连接 \(clean)：品牌已指定为「\(selectedBrand.title)」，直接使用该协议")
+            hasConnectedOnce = false
+            linkState = .reconnecting
+            connectBrand(forced, host: clean)
+            return
+        }
+
+        appendLog("手动连接 \(clean)：开始端口探测")
         PortScanner.probe(host: clean) { [weak self] ports in
             Task { @MainActor in
                 guard let self = self else { return }
@@ -426,16 +564,22 @@ final class RemoteController: NSObject, ObservableObject {
 
                 if ports.contains(6553) {
                     self.appendLog("→ 命中 6553，使用 TCL 协议")
-                    self.connectTCL(host: clean)
+                    self.connectBrand(.tcl, host: clean)
                 } else if ports.contains(6466) {
                     self.appendLog("→ 命中 6466，使用 Google TV 协议")
                     self.connectRemote(host: clean, pairIfNeeded: true)
                 } else if ports.contains(8060) {
-                    self.state = .failed("检测到 8060 端口：这是 Roku 系统，暂不支持")
-                    self.message = "这台电视是 Roku 系统，需要另一套协议"
+                    self.appendLog("→ 命中 8060，使用 Roku 协议")
+                    self.connectBrand(.roku, host: clean)
+                } else if ports.contains(3000) || ports.contains(3001) {
+                    self.appendLog("→ 命中 3000/3001，使用 LG webOS 协议")
+                    self.connectBrand(.lg, host: clean)
+                } else if ports.contains(8002) || ports.contains(8001) || ports.contains(36866) {
+                    self.appendLog("→ 命中三星端口，使用三星 Tizen 协议")
+                    self.connectBrand(.samsung, host: clean)
                 } else {
                     self.appendLog("→ 无已知遥控端口，回退尝试 TCL 协议")
-                    self.connectTCL(host: clean)
+                    self.connectBrand(.tcl, host: clean)
                 }
             }
         }
@@ -459,13 +603,12 @@ final class RemoteController: NSObject, ObservableObject {
     // MARK: - 遥控命令
 
     func sendKey(_ keyCode: Int) {
-        if currentProtocol == .tcl {
+        if currentProtocol != .googleTV {
             // 重连期间 state 仍是 .connected（界面保留），但实际没有可用连接
-            guard let remote = tclRemote, linkState == .online,
-                  let key = Self.googleToTCL[keyCode] else {
+            guard let remote = link, linkState == .online else {
                 return   // 重连中：界面顶部横幅已提示，直接丢弃按键
             }
-            remote.sendKey(key)
+            remote.sendKey(googleCode: keyCode)
             Haptics.key()
             return
         }
@@ -476,17 +619,17 @@ final class RemoteController: NSObject, ObservableObject {
     }
 
     /// 向电视当前的输入框注入文字。
-    /// TCL 用 T-Cast 的 `155>>` 文本注入；Google TV 走 IME 批次。
+    /// TCL 用 T-Cast `155>>`；三星 SendInputString；LG ime/insertText；Roku Lit_；Google TV 走 IME 批次。
     /// 返回值表示是否真的发出去了（重连中会返回 false）。
     @discardableResult
     func sendText(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
 
-        if currentProtocol == .tcl {
-            guard let remote = tclRemote, linkState == .online else { return false }
+        if currentProtocol != .googleTV {
+            guard let remote = link, linkState == .online else { return false }
             let ok = remote.sendText(trimmed)
-            if ok { appendLog("TCL → 注入文字（\(trimmed.count) 字）") }
+            if ok { appendLog("\(currentProtocol.label) → 注入文字（\(trimmed.count) 字）") }
             return ok
         }
 
@@ -501,10 +644,10 @@ final class RemoteController: NSObject, ObservableObject {
 
     /// 回车 / 确认（TCL 搜索框里用来触发搜索）
     func sendConfirm() {
-        if currentProtocol == .tcl {
-            guard let remote = tclRemote, linkState == .online else { return }
+        if currentProtocol != .googleTV {
+            guard let remote = link, linkState == .online else { return }
             remote.sendEnter()
-            appendLog("TCL → 回车")
+            appendLog("\(currentProtocol.label) → 回车")
             return
         }
         sendKey(66)
@@ -512,7 +655,7 @@ final class RemoteController: NSObject, ObservableObject {
 
     func launch(_ appID: String) {
         guard state == .connected, !appID.isEmpty else { return }
-        guard currentProtocol != .tcl else { return } // TCL 协议暂不支持启动应用
+        guard currentProtocol == .googleTV else { return } // 应用启动仅 Google TV 协议支持
         let link = appID.contains(":") ? appID : "market://launch?id=\(appID)"
         send(Proto.message(field: 90, payload: Proto.stringField(1, link)))
     }
@@ -524,10 +667,7 @@ final class RemoteController: NSObject, ObservableObject {
         autoReconnecting = false
         connection?.cancel()
         connection = nil
-        tclRemote?.onDisconnect = nil
-        tclRemote?.onIncoming = nil
-        tclRemote?.disconnect()
-        tclRemote = nil
+        closeLink()
         state = .disconnected
         linkState = .idle
         hasConnectedOnce = false
@@ -562,14 +702,12 @@ final class RemoteController: NSObject, ObservableObject {
         open(host: host, port: 6466, mode: .remote)
     }
 
-    private func connectTCL(host: String) {
-        currentProtocol = .tcl
+    /// 连接品牌协议设备（TCL / 三星 / LG / Roku），走统一的自动重连循环
+    private func connectBrand(_ kind: ProtocolKind, host: String) {
+        currentProtocol = kind
         currentHost = host
         // 切换目标前先关掉旧连接，避免两条遥控会话互相踢
-        tclRemote?.onDisconnect = nil
-        tclRemote?.onIncoming = nil
-        tclRemote?.disconnect()
-        tclRemote = nil
+        closeLink()
         startAutoReconnect(host: host, manual: true)
     }
 
@@ -595,48 +733,49 @@ final class RemoteController: NSObject, ObservableObject {
             var attempt = 0
             while !Task.isCancelled, self.reconnectGeneration == gen {
                 attempt += 1
+                let brandLabel = self.currentProtocol.label
                 self.autoReconnecting = true
                 self.reconnectAttempt = attempt
                 self.linkState = .reconnecting
                 // 关键：连过电视就保持遥控界面，只更新顶部横幅；没连过才回到扫描页
                 self.state = self.hasConnectedOnce ? .connected : .connecting
-                self.message = attempt == 1 ? "正在连接 \(host) …" : "正在重连（第 \(attempt) 次）…"
+                self.message = attempt == 1 ? "正在连接 \(host)（\(brandLabel)）…" : "正在重连（第 \(attempt) 次）…"
 
-                let tcl = TCLRemote()
-                tcl.onIncoming = { [weak self, weak tcl] text in
+                guard let remote = self.makeLink(for: self.currentProtocol) else {
+                    self.appendLog("✗ 协议 \(brandLabel) 没有对应的连接实现")
+                    return
+                }
+                remote.onIncoming = { [weak self, weak remote] text in
                     Task { @MainActor in
-                        guard let self = self, let tcl = tcl, self.tclRemote === tcl else { return }
+                        guard let self = self, let remote = remote, self.link === remote else { return }
                         self.appendLog(text)
                     }
                 }
                 // 断线回调必须在 connect 之前挂上：否则「握手成功但立刻断开」会漏掉
-                tcl.onDisconnect = { [weak self, weak tcl] reason in
+                remote.onDisconnect = { [weak self, weak remote] reason in
                     Task { @MainActor in
-                        guard let self = self, let tcl = tcl, self.tclRemote === tcl else { return }
+                        guard let self = self, let remote = remote, self.link === remote else { return }
                         self.handleLinkLost(reason: reason)
                     }
                 }
 
                 let ok: Bool = await withCheckedContinuation { cont in
-                    tcl.connect(host: host) { result in
+                    remote.connect(host: host) { result in
                         cont.resume(returning: result)
                     }
                 }
                 // 任务被取消（用户断开 / 又发起了新重连）：必须关掉这条连接，
                 // 否则孤儿连接会占着电视唯一的遥控通道，导致下一条连接被踢。
                 guard !Task.isCancelled, self.reconnectGeneration == gen else {
-                    tcl.onDisconnect = nil
-                    tcl.onIncoming = nil
-                    tcl.disconnect()
+                    remote.onDisconnect = nil
+                    remote.onIncoming = nil
+                    remote.disconnect()
                     return
                 }
 
                 if ok {
-                    self.tclRemote?.onDisconnect = nil
-                    self.tclRemote?.onIncoming = nil
-                    self.tclRemote?.disconnect()
-                    self.tclRemote = tcl
-                    self.currentProtocol = .tcl
+                    self.closeLink()
+                    self.link = remote
                     self.currentHost = host
                     self.state = .connected
                     self.hasConnectedOnce = true
@@ -646,13 +785,13 @@ final class RemoteController: NSObject, ObservableObject {
                     self.lastDisconnectReason = ""
                     self.lastConnectedAt = Date()
                     self.message = "已连接，可以遥控了"
-                    self.appendLog("TCL ✓ 连接成功（第 \(attempt) 次）")
+                    self.appendLog("\(brandLabel) ✓ 连接成功（第 \(attempt) 次）")
                     Haptics.success()
                     self.saveDevice()
                     return
                 }
 
-                self.appendLog("TCL ✗ 第 \(attempt) 次连接失败")
+                self.appendLog("\(brandLabel) ✗ 第 \(attempt) 次连接失败")
                 if attempt % 3 == 0 {
                     self.appendLog("连续失败，回退扫描一次（电视 IP 可能已变化）")
                     self.startBrowsing()
@@ -661,7 +800,7 @@ final class RemoteController: NSObject, ObservableObject {
                     self.autoReconnecting = false
                     self.linkState = .offline
                     if self.lastDisconnectReason.isEmpty {
-                        self.lastDisconnectReason = "多次连接失败，请确认电视已开机"
+                        self.lastDisconnectReason = "多次连接失败，请确认电视已开机\(self.currentProtocol == .samsung || self.currentProtocol == .lg ? "（三星/LG 需在电视上确认「允许」弹窗）" : "")"
                     }
                     if self.hasConnectedOnce {
                         self.state = .connected      // 保留遥控界面，用户可点横幅重试
@@ -680,13 +819,13 @@ final class RemoteController: NSObject, ObservableObject {
     private func handleLinkLost(reason: String) {
         guard linkState == .online else { return }
         let uptime = lastConnectedAt.map { Date().timeIntervalSince($0) } ?? 0
-        appendLog("TCL ✗ 连接断开：\(reason)")
+        appendLog("\(currentProtocol.label) ✗ 连接断开：\(reason)")
         Haptics.warning()
         lastDisconnectReason = reason
         linkState = .reconnecting
         autoReconnecting = true
         reconnectAttempt = 0
-        tclRemote = nil
+        closeLink()
         if hasConnectedOnce {
             state = .connected               // 关键：遥控界面保持不动，只弹横幅
         }
@@ -887,8 +1026,8 @@ final class RemoteController: NSObject, ObservableObject {
 
     private func saveDevice() {
         guard !currentHost.isEmpty else { return }
-        let kind = currentProtocol == .tcl ? "tcl" : "google"
-        DeviceStore.save(host: currentHost, name: currentDeviceName, kind: kind)
+        DeviceStore.save(host: currentHost, name: currentDeviceName,
+                         kind: currentProtocol.storageKey)
     }
 }
 
@@ -1001,10 +1140,7 @@ extension RemoteController: NetServiceBrowserDelegate, NetServiceDelegate {
         for address in addresses {
             if let host = Self.hostString(from: address) {
                 Task { @MainActor in
-                    let device = Device(name: sender.name, host: host, kind: .googleTV)
-                    if !self.devices.contains(where: { $0.host == host }) {
-                        self.devices.append(device)
-                    }
+                    self.mergeDevice(name: sender.name, host: host, kind: .googleTV, trusted: true)
                 }
                 break
             }

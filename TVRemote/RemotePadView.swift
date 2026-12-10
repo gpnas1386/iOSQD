@@ -12,7 +12,6 @@ struct RemotePadView: View {
     @EnvironmentObject var controller: RemoteController
     @EnvironmentObject var store: PadLayoutStore
 
-    @State private var text = ""
     @State private var appID = ""
 
     var body: some View {
@@ -32,10 +31,8 @@ struct RemotePadView: View {
             VStack(spacing: 16) {
                 keyGrid
 
-                if controller.isTCL {
-                    TextInputSection()
-                } else {
-                    inputSection
+                TextInputSection()
+                if !controller.isTCL {
                     appSection
                 }
             }
@@ -79,24 +76,6 @@ struct RemotePadView: View {
                         controller.sendKey(code)
                     }
                 }
-            }
-        }
-    }
-
-    // MARK: 文字输入（Google TV）
-
-    private var inputSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("文字输入").font(.caption).foregroundColor(.secondary)
-            HStack(spacing: 10) {
-                TextField("发送文字到电视", text: $text)
-                    .textFieldStyle(.roundedBorder)
-                    .autocorrectionDisabled()
-                Button("发送") {
-                    controller.sendText(text)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(text.isEmpty)
             }
         }
     }
