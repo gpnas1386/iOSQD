@@ -61,6 +61,9 @@ struct ContentView: View {
                     }
                     .disabled(controller.isScanning)
                 }
+                ToolbarItem(placement: .navigationBarLeading) {
+                    brandMenu
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         showDevices = true
@@ -93,6 +96,35 @@ struct ContentView: View {
                 LogView()
                     .environmentObject(controller)
             }
+        }
+    }
+
+    // MARK: 品牌菜单（常驻工具栏，遥控界面 / 扫描页均可切换）
+
+    private var brandMenu: some View {
+        Menu {
+            Section("品牌 / 协议") {
+                ForEach(TVBrand.allCases) { brand in
+                    Button {
+                        controller.changeBrand(brand)
+                    } label: {
+                        if controller.selectedBrand == brand {
+                            Label(brand.title, systemImage: "checkmark")
+                        } else {
+                            Text(brand.title)
+                        }
+                    }
+                }
+            }
+            Section {
+                Button {
+                    showDevices = true
+                } label: {
+                    Label("扫描设备 / 手动输入 IP…", systemImage: "magnifyingglass")
+                }
+            }
+        } label: {
+            Image(systemName: "square.stack.3d.up")
         }
     }
 
@@ -417,7 +449,7 @@ struct DeviceListView: View {
                 Section("品牌 / 协议") {
                     Picker("连接方式", selection: Binding(
                         get: { controller.selectedBrand },
-                        set: { controller.selectedBrand = $0 }
+                        set: { controller.changeBrand($0) }
                     )) {
                         ForEach(TVBrand.allCases) { brand in
                             Text(brand.title).tag(brand)

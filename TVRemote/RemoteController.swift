@@ -711,6 +711,61 @@ final class RemoteController: NSObject, ObservableObject {
         startAutoReconnect(host: host, manual: true)
     }
 
+    /// 切换品牌协议：已有目标 IP 就立即用新协议重连（保留遥控界面）；
+    /// 还没连过电视就触发一次扫描。遥控界面下随时可用。
+    func changeBrand(_ brand: TVBrand) {
+        guard brand != selectedBrand else { return }
+        selectedBrand = brand
+        appendLog("── 切换品牌 → \(brand.title) ──")
+
+        guard !currentHost.isEmpty else {
+            // 尚无目标电视：切完品牌直接重新扫描，扫到后按新品牌连
+            refresh()
+            return
+        }
+
+        // 保留遥控界面，顶部横幅提示切换中
+        hasConnectedOnce = true
+        linkState = .reconnecting
+        state = .connected
+        reconnectAttempt = 0
+        lastDisconnectReason = ""
+        message = "切换为 \(brand.title)，正在连接 \(currentHost) …"
+
+        switch brand {
+        case .auto:
+            appendLog("自动检测：探测 \(currentHost) 的遥控端口")
+            PortScanner.probe(host: currentHost) { [weak self] ports in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    let kind = Self.bestKind(fromPorts: ports)
+                    self.appendLog("探测结果 → \(kind.label)")
+                    if kind == .googleTV {
+                        self.connectRemote(host: self.currentHost, pairIfNeeded: true)
+                    } else {
+                        self.connectBrand(kind, host: self.currentHost)
+                    }
+                }
+            }
+        case .googleTV:
+            connectRemote(host: currentHost, pairIfNeeded: true)
+        case .tcl, .samsung, .lg, .roku:
+            if let kind = brand.kind {
+                connectBrand(kind, host: currentHost)
+            }
+        }
+    }
+
+    /// 按开放端口推断最可能的协议（与 connectManually 的规则保持一致）
+    private static func bestKind(fromPorts ports: [UInt16]) -> ProtocolKind {
+        if ports.contains(6553) { return .tcl }
+        if ports.contains(8060) { return .roku }
+        if ports.contains(3000) || ports.contains(3001) { return .lg }
+        if ports.contains(8001) || ports.contains(8002) || ports.contains(36866) { return .samsung }
+        if ports.contains(6466) { return .googleTV }
+        return .tcl
+    }
+
     /// 自动重连循环：失败每 3 秒重试，最多 40 次（约 2 分钟）
     /// 每 3 次失败回退做一次扫描，以防电视 DHCP 换了 IP。
     /// - Parameters:
