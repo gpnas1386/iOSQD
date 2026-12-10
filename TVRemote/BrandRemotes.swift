@@ -38,6 +38,12 @@ protocol RemoteLink: AnyObject {
 }
 
 extension TCLRemote: RemoteLink {
+    // TCLRemote.connect 带默认 timeout 参数，Swift 视为不同签名，
+    // 显式补一个与协议一致的入口。
+    func connect(host: String, completion: @escaping (Bool) -> Void) {
+        connect(host: host, timeout: 5, completion: completion)
+    }
+
     func sendKey(googleCode: Int) {
         guard let key = GoogleKeyMap.toTCL[googleCode] else { return }
         sendKey(key)
